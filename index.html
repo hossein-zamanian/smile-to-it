@@ -20,12 +20,10 @@
         #videoInput {
             position: absolute;
             top: 0; left: 0;
-            opacity: 0; 
+            opacity: 0;
             pointer-events: none;
             z-index: 0;
-            /* We mirror the video visually for debugging, 
-               but face-api reads raw data. Logic handles inversion below. */
-            transform: scaleX(-1);
+            transform: scaleX(-1); /* mirror for natural feel */
         }
         #status {
             position: absolute;
@@ -38,7 +36,7 @@
             font-size: 12px;
             text-transform: uppercase;
             letter-spacing: 3px;
-            text-shadow: 0 0 10px rgba(93, 121, 142, 0.4);
+            text-shadow: 0 0 10px rgba(93,121,142,0.4);
             transition: color 0.5s;
         }
         #loading {
@@ -55,386 +53,502 @@
             text-align: center;
             box-shadow: 0 0 30px rgba(0,0,0,1);
         }
+        /* Vignette overlay */
+        #vignette {
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            z-index: 5;
+            background: radial-gradient(circle at center,
+                                        rgba(0,0,0,0) 0%,
+                                        rgba(0,0,0,0.25) 60%,
+                                        rgba(0,0,0,0.8) 100%);
+        }
     </style>
     <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
 </head>
 <body>
 
-    <div id="loading">Initializing Neural Link...<br><br><span style="font-size:11px; opacity:0.6; font-family:sans-serif">Please allow camera access</span></div>
-    <div id="status">System Standby</div>
-    
-    <video id="videoInput" width="320" height="240" autoplay muted playsinline></video>
+<div id="loading">
+    Initializing Neural Link...<br><br>
+    <span style="font-size:11px; opacity:0.6; font-family:sans-serif">
+        Please allow camera access
+    </span>
+</div>
+<div id="status">System Standby</div>
+<div id="vignette"></div>
 
-    <script type="importmap">
-        {
-            "imports": {
-                "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+<video id="videoInput" width="320" height="240" autoplay muted playsinline></video>
+
+<script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+        }
+    }
+</script>
+
+<script type="module">
+    import * as THREE from 'three';
+
+    // --- 1. CONFIGURATION ---
+    const CONFIG = {
+        rotationSpeedHappy: 0.00025, // very calm
+        rotationSpeedAngry: 0.0045,  // spinning fast when angry
+
+        waveIntensity: 50,
+
+        // Dimensions
+        planetRadius: 37,
+        ringInner: 104,
+        ringOuter: 157,
+
+        // Colors
+        planetColorPeace: '#63b69b',
+        ringColorPeace: '#5d798e',
+        planetColorAnger: '#ff3300',
+        ringColorAnger: '#ffcc00',
+
+        particleSize: 1.79,
+        starOpacity: 0.2,
+        bokehOpacity: 0.45,
+
+        // Smoothing
+        smoothPosition: 0.03,
+        smoothZoom: 0.02,
+        smoothEmotion: 0.03,
+        baseDistance: 350,
+
+        // Head-tracking limits
+        maxTilt: 0.45,
+
+        // When we lose the face, how fast to relax back
+        relaxSpeed: 0.01
+    };
+
+    // --- 2. THREE.JS SETUP ---
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x000000, 0.001);
+
+    const camera = new THREE.PerspectiveCamera(
+        60,
+        window.innerWidth / window.innerHeight,
+        1,
+        1000
+    );
+    camera.position.set(0, 0, CONFIG.baseDistance);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    document.body.appendChild(renderer.domElement);
+
+    // --- 3. TEXTURES ---
+    const getSharpTexture = () => {
+        const c = document.createElement('canvas'); c.width = 32; c.height = 32;
+        const ctx = c.getContext('2d');
+        const g = ctx.createRadialGradient(16,16,0,16,16,16);
+        g.addColorStop(0,'rgba(255,255,255,1)');
+        g.addColorStop(0.4,'rgba(255,255,255,0.3)');
+        g.addColorStop(1,'rgba(0,0,0,0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0,0,32,32);
+        return new THREE.CanvasTexture(c);
+    };
+    const getBlurTexture = () => {
+        const c = document.createElement('canvas'); c.width = 64; c.height = 64;
+        const ctx = c.getContext('2d');
+        const g = ctx.createRadialGradient(32,32,0,32,32,32);
+        g.addColorStop(0,'rgba(255,255,255,0.8)');
+        g.addColorStop(0.4,'rgba(255,255,255,0.1)');
+        g.addColorStop(1,'rgba(0,0,0,0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0,0,64,64);
+        return new THREE.CanvasTexture(c);
+    };
+    const texSharp = getSharpTexture();
+    const texBlur = getBlurTexture();
+
+    // --- 4. PARTICLE SYSTEM ---
+    const count = 25000;
+    const geometry = new THREE.BufferGeometry();
+
+    const pos = [];
+    const tOrder = [];
+    const tChaos = [];
+    const colCurrent = [];
+    const colPeace = [];
+    const colAnger = [];
+    const lightFactor = []; // per-particle lighting factor
+
+    const cPlanetP = new THREE.Color(CONFIG.planetColorPeace);
+    const cRingP   = new THREE.Color(CONFIG.ringColorPeace);
+    const cPlanetA = new THREE.Color(CONFIG.planetColorAnger);
+    const cRingA   = new THREE.Color(CONFIG.ringColorAnger);
+
+    const lightDir = new THREE.Vector3(0.4, 0.6, 1).normalize();
+
+    for (let i = 0; i < count; i++) {
+        let ox, oy, oz;
+        let pR, pG, pB;
+        let aR, aG, aB;
+
+        if (i < count * 0.65) {
+            // --- Planet ---
+            const theta = Math.random() * Math.PI * 2;
+            const phi   = Math.acos((Math.random() * 2) - 1);
+            const r     = CONFIG.planetRadius + (Math.random() - 0.5) * 2;
+
+            ox = r * Math.sin(phi) * Math.cos(theta);
+            oy = r * Math.sin(phi) * Math.sin(theta);
+            oz = r * Math.cos(phi);
+
+            if (Math.random() > 0.6) {
+                // Bright white spark
+                pR = pG = pB = 1;
+                aR = aG = 1; aB = 0.5;
+            } else {
+                pR = cPlanetP.r; pG = cPlanetP.g; pB = cPlanetP.b;
+                aR = cPlanetA.r; aG = cPlanetA.g; aB = cPlanetA.b;
+            }
+        } else {
+            // --- Ring ---
+            const ang = Math.random() * Math.PI * 2;
+            const r   = CONFIG.ringInner + Math.random() * (CONFIG.ringOuter - CONFIG.ringInner);
+            ox = Math.cos(ang) * r;
+            oy = (Math.random() - 0.5) * 1.5;
+            oz = Math.sin(ang) * r;
+
+            // Banding
+            const rNorm = (r - CONFIG.ringInner) / (CONFIG.ringOuter - CONFIG.ringInner);
+            const band  = Math.round(rNorm * 5);        // 6 bands
+            const bandFactor = 0.7 + (band / 10);       // 0.7–1.2
+
+            if (Math.random() > 0.5) {
+                pR = 0.7 * bandFactor;
+                pG = 0.8 * bandFactor;
+                pB = 0.9 * bandFactor;
+                aR = 1.0; aG = 0.9; aB = 0.2;
+            } else {
+                pR = cRingP.r * bandFactor;
+                pG = cRingP.g * bandFactor;
+                pB = cRingP.b * bandFactor;
+                aR = cRingA.r * bandFactor;
+                aG = cRingA.g * bandFactor;
+                aB = cRingA.b * bandFactor;
             }
         }
-    </script>
 
-    <script type="module">
-        import * as THREE from 'three';
+        // Chaos state
+        const cx = (Math.random() - 0.5) * 600;
+        const cy = (Math.random() - 0.5) * 400;
+        const cz = (Math.random() - 0.5) * 400;
 
-        // --- 1. CONFIGURATION ---
-        const CONFIG = {
-            rotationSpeed: 0.00076,
-            waveIntensity: 50,
-            
-            // Dimensions
-            planetRadius: 37,
-            ringInner: 104,
-            ringOuter: 157,
-            
-            // Colors
-            planetColorPeace: '#63b69b', 
-            ringColorPeace: '#5d798e',   
-            planetColorAnger: '#ff3300', 
-            ringColorAnger: '#ffcc00',   
-            
-            particleSize: 1.791,
-            starOpacity: 0.2,
-            bokehOpacity: 0.45,
-            
-            // Smoothing
-            smoothPosition: 0.03, // Slightly higher for responsiveness
-            smoothZoom: 0.02,
-            smoothEmotion: 0.03,
-            baseDistance: 350 
-        };
+        pos.push(ox, oy, oz);
+        tOrder.push(ox, oy, oz);
+        tChaos.push(cx, cy, cz);
+        colCurrent.push(pR, pG, pB);
+        colPeace.push(pR, pG, pB);
+        colAnger.push(aR, aG, aB);
 
-        // --- 2. THREE.JS SETUP ---
-        const scene = new THREE.Scene();
-        scene.fog = new THREE.FogExp2(0x000000, 0.001);
+        // Lighting factor (based on ordered position)
+        const v = new THREE.Vector3(ox, oy, oz).normalize();
+        const dot = v.dot(lightDir);
+        const intensity = 0.2 + Math.max(0, dot) * 0.8; // 0.2–1
+        lightFactor.push(intensity);
+    }
 
-        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 1, 1000);
-        camera.position.set(0, 0, CONFIG.baseDistance);
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colCurrent, 3));
 
-        const renderer = new THREE.WebGLRenderer({ antialias: true });
+    const material = new THREE.PointsMaterial({
+        size: CONFIG.particleSize,
+        map: texSharp,
+        vertexColors: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        transparent: true,
+        opacity: 0.9
+    });
+
+    const system = new THREE.Points(geometry, material);
+
+    // --- 5. STARS & BOKEH ---
+    // Background stars
+    const geoBg = new THREE.BufferGeometry();
+    const posBg = [];
+    for (let i = 0; i < 3000; i++) {
+        const x = (Math.random() - 0.5) * 1200;
+        const y = (Math.random() - 0.5) * 1200;
+        const z = (Math.random() - 0.5) * 1200;
+        if (Math.abs(x) < 200) continue;
+        posBg.push(x, y, z);
+    }
+    geoBg.setAttribute('position', new THREE.Float32BufferAttribute(posBg, 3));
+    const stars = new THREE.Points(
+        geoBg,
+        new THREE.PointsMaterial({
+            size: 2,
+            map: texSharp,
+            transparent: true,
+            opacity: CONFIG.starOpacity,
+            blending: THREE.AdditiveBlending
+        })
+    );
+
+    // Bokeh foreground
+    const bokehCount = 200;
+    const geoFg = new THREE.BufferGeometry();
+    const posFg = [];
+    const tOrderFg = [];
+    const tChaosFg = [];
+    const colFg = [];
+    const colFgPeace = [];
+    const colFgAnger = [];
+
+    for (let i = 0; i < bokehCount; i++) {
+        const x = (Math.random() - 0.5) * 300;
+        const y = (Math.random() - 0.5) * 200;
+        const z = 100 + Math.random() * 150;
+        posFg.push(x, y, z);
+        tOrderFg.push(x * 1.5, y * 1.5, z);
+        tChaosFg.push(x, y, z);
+        colFg.push(1, 1, 1);
+        colFgPeace.push(1, 0.9, 0.8);
+        colFgAnger.push(1, 0.4, 0.1);
+    }
+    geoFg.setAttribute('position', new THREE.Float32BufferAttribute(posFg, 3));
+    geoFg.setAttribute('color', new THREE.Float32BufferAttribute(colFg, 3));
+    const bokeh = new THREE.Points(
+        geoFg,
+        new THREE.PointsMaterial({
+            size: 8,
+            map: texBlur,
+            transparent: true,
+            opacity: CONFIG.bokehOpacity,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+            vertexColors: true
+        })
+    );
+
+    const universe = new THREE.Group();
+    universe.add(system);
+    universe.add(stars);
+    universe.add(bokeh);
+    universe.rotation.z = 0.2;
+    universe.rotation.x = 0.2;
+    scene.add(universe);
+
+    // --- 6. AI LOGIC (Position Based) ---
+    let targetEmotionState = 0.5;
+    let targetHeadX = 0;
+    let targetHeadY = 0;
+    let targetZoomZ = CONFIG.baseDistance;
+
+    let currEmotionState = 0.5;
+    let currHeadX = 0;
+    let currHeadY = 0;
+    let currZoomZ = CONFIG.baseDistance;
+
+    let lastDetectionTime = 0;
+
+    const video = document.getElementById('videoInput');
+    const statusText = document.getElementById('status');
+    const loadingScreen = document.getElementById('loading');
+
+    async function startAI() {
+        const modelURL = 'https://justadudewhohacks.github.io/face-api.js/models';
+        try {
+            await faceapi.nets.tinyFaceDetector.loadFromUri(modelURL);
+            await faceapi.nets.faceExpressionNet.loadFromUri(modelURL);
+            const stream = await navigator.mediaDevices.getUserMedia({ video: {} });
+            video.srcObject = stream;
+            video.addEventListener('play', () => {
+                loadingScreen.style.display = 'none';
+                detectFace();
+            });
+        } catch (err) {
+            loadingScreen.innerHTML = "Error accessing webcam.";
+            console.error(err);
+        }
+    }
+
+    async function detectFace() {
+        if (video.paused || video.ended) return;
+
+        const detection = await faceapi
+            .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
+            .withFaceExpressions();
+
+        const now = Date.now();
+
+        if (detection) {
+            lastDetectionTime = now;
+
+            const { happy, angry } = detection.expressions;
+            const newEmotion = 0.5 - (happy * 0.5) + (angry * 0.5);
+            if (Math.abs(newEmotion - targetEmotionState) > 0.05) {
+                targetEmotionState = newEmotion;
+            }
+
+            const box = detection.detection.box;
+            const centerX = box.x + (box.width / 2);
+            const centerY = box.y + (box.height / 2);
+
+            // normalized (-1..1)
+            const normX = (centerX - 160) / 160;
+            const normY = (centerY - 120) / 120;
+
+            if (Math.abs(normX - targetHeadX) > 0.02) targetHeadX = normX;
+            if (Math.abs(normY - targetHeadY) > 0.02) targetHeadY = normY;
+
+            const faceWidth = box.width;
+            const zoomOffset = (faceWidth - 110) * 1.5;
+            let rawZoomZ = CONFIG.baseDistance - zoomOffset;
+            rawZoomZ = Math.min(Math.max(rawZoomZ, 150), 500);
+            targetZoomZ = rawZoomZ;
+
+            // UI text
+            if (happy > 0.6) {
+                statusText.innerText = "State: Harmonic";
+                statusText.style.color = CONFIG.planetColorPeace;
+            } else if (angry > 0.6) {
+                statusText.innerText = "State: Critical";
+                statusText.style.color = CONFIG.planetColorAnger;
+            } else {
+                statusText.innerText = "Tracking Pilot Coordinates";
+                statusText.style.color = "#88ccff";
+            }
+        } else {
+            statusText.innerText = "Signal Weak - Holding Position";
+            statusText.style.color = "#555";
+        }
+
+        setTimeout(detectFace, 80);
+    }
+
+    startAI();
+
+    // --- 7. ANIMATION LOOP ---
+    const clock = new THREE.Clock();
+
+    function animate() {
+        requestAnimationFrame(animate);
+        const time = clock.getElapsedTime();
+        const now = Date.now();
+
+        // Relax targets if we lost the face for a while
+        if (now - lastDetectionTime > 1500) {
+            targetEmotionState += (0.5 - targetEmotionState) * CONFIG.relaxSpeed;
+            targetHeadX += (0 - targetHeadX) * CONFIG.relaxSpeed;
+            targetHeadY += (0 - targetHeadY) * CONFIG.relaxSpeed;
+            targetZoomZ += (CONFIG.baseDistance - targetZoomZ) * CONFIG.relaxSpeed;
+        }
+
+        // Smoothing
+        currEmotionState += (targetEmotionState - currEmotionState) * CONFIG.smoothEmotion;
+        currHeadX += (targetHeadX - currHeadX) * CONFIG.smoothPosition;
+        currHeadY += (targetHeadY - currHeadY) * CONFIG.smoothPosition;
+        currZoomZ += (targetZoomZ - currZoomZ) * CONFIG.smoothZoom;
+
+        // Camera zoom
+        camera.position.z = currZoomZ;
+
+        // Base rotation driven purely by emotion:
+        // currEmotionState ~ 0 when happy, ~1 when angry
+        const rotSpeed =
+            CONFIG.rotationSpeedHappy * (1 - currEmotionState) +
+            CONFIG.rotationSpeedAngry * currEmotionState;
+
+        universe.rotation.y += rotSpeed;
+
+        // Head-tracking & wobble
+        const wobble = 0.03 * Math.sin(time * 0.7);
+        const clampedX = THREE.MathUtils.clamp(currHeadY * 0.6, -CONFIG.maxTilt, CONFIG.maxTilt);
+        const clampedZ = THREE.MathUtils.clamp(-currHeadX * 0.6, -CONFIG.maxTilt, CONFIG.maxTilt);
+
+        universe.rotation.x = 0.2 + clampedX + wobble;
+        universe.rotation.z = 0.2 + clampedZ;
+
+        // PARTICLES (color + morph)
+        const p = system.geometry.attributes.position.array;
+        const c = system.geometry.attributes.color.array;
+        const tO = tOrder;
+        const tC = tChaos;
+        const lf = lightFactor;
+
+        for (let i = 0, i3 = 0; i < count; i++, i3 += 3) {
+            // Colors: mix peace/anger then apply light
+            let r = colPeace[i3]   * (1 - currEmotionState) + colAnger[i3]   * currEmotionState;
+            let g = colPeace[i3+1] * (1 - currEmotionState) + colAnger[i3+1] * currEmotionState;
+            let b = colPeace[i3+2] * (1 - currEmotionState) + colAnger[i3+2] * currEmotionState;
+
+            const light = lf[i];
+            r *= light; g *= light; b *= light;
+
+            c[i3]   = r;
+            c[i3+1] = g;
+            c[i3+2] = b;
+
+            // Positions: order vs chaos
+            let ox = tO[i3];
+            let oy = tO[i3+1];
+            let oz = tO[i3+2];
+
+            if (currEmotionState < 0.5 && i < count * 0.65) {
+                const pulse = 1 + Math.sin(time + ox * 0.1) * 0.02;
+                ox *= pulse; oy *= pulse; oz *= pulse;
+            }
+
+            let cx = tC[i3];
+            let cy = tC[i3+1];
+            let cz = tC[i3+2];
+
+            cy += Math.sin(time * 0.5 + cx * 0.05) * CONFIG.waveIntensity;
+
+            p[i3]   = ox * (1 - currEmotionState) + cx * currEmotionState;
+            p[i3+1] = oy * (1 - currEmotionState) + cy * currEmotionState;
+            p[i3+2] = oz * (1 - currEmotionState) + cz * currEmotionState;
+        }
+        system.geometry.attributes.position.needsUpdate = true;
+        system.geometry.attributes.color.needsUpdate = true;
+
+        // BOKEH
+        const pB = bokeh.geometry.attributes.position.array;
+        const cB = bokeh.geometry.attributes.color.array;
+
+        for (let i = 0, i3 = 0; i < bokehCount; i++, i3 += 3) {
+            cB[i3]   = colFgPeace[i3]   * (1 - currEmotionState) + colFgAnger[i3]   * currEmotionState;
+            cB[i3+1] = colFgPeace[i3+1] * (1 - currEmotionState) + colFgAnger[i3+1] * currEmotionState;
+            cB[i3+2] = colFgPeace[i3+2] * (1 - currEmotionState) + colFgAnger[i3+2] * currEmotionState;
+
+            const drift = Math.sin(time * 0.2 + i) * 10;
+            let ox = tOrderFg[i3];
+            let oy = tOrderFg[i3+1] + drift;
+            let oz = tOrderFg[i3+2];
+
+            let cx = tChaosFg[i3];
+            let cy = tChaosFg[i3+1] + drift;
+            let cz = tChaosFg[i3+2];
+
+            pB[i3]   = ox * (1 - currEmotionState) + cx * currEmotionState;
+            pB[i3+1] = oy * (1 - currEmotionState) + cy * currEmotionState;
+            pB[i3+2] = oz * (1 - currEmotionState) + cz * currEmotionState;
+        }
+        bokeh.geometry.attributes.position.needsUpdate = true;
+        bokeh.geometry.attributes.color.needsUpdate = true;
+
+        renderer.render(scene, camera);
+    }
+
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
         renderer.setSize(window.innerWidth, window.innerHeight);
-        renderer.setPixelRatio(window.devicePixelRatio);
-        document.body.appendChild(renderer.domElement);
+    });
 
-        // --- 3. TEXTURES ---
-        const getSharpTexture = () => {
-            const c = document.createElement('canvas'); c.width=32; c.height=32;
-            const ctx = c.getContext('2d');
-            const g = ctx.createRadialGradient(16,16,0,16,16,16);
-            g.addColorStop(0,'rgba(255,255,255,1)');
-            g.addColorStop(0.4,'rgba(255,255,255,0.3)');
-            g.addColorStop(1,'rgba(0,0,0,0)');
-            ctx.fillStyle=g; ctx.fillRect(0,0,32,32);
-            return new THREE.CanvasTexture(c);
-        };
-        const getBlurTexture = () => {
-            const c = document.createElement('canvas'); c.width=64; c.height=64;
-            const ctx = c.getContext('2d');
-            const g = ctx.createRadialGradient(32,32,0,32,32,32);
-            g.addColorStop(0,'rgba(255,255,255,0.8)');
-            g.addColorStop(0.4,'rgba(255,255,255,0.1)');
-            g.addColorStop(1,'rgba(0,0,0,0)');
-            ctx.fillStyle=g; ctx.fillRect(0,0,64,64);
-            return new THREE.CanvasTexture(c);
-        };
-        const texSharp = getSharpTexture();
-        const texBlur = getBlurTexture();
-
-        // --- 4. PARTICLE SYSTEM ---
-        const count = 25000;
-        const geometry = new THREE.BufferGeometry();
-        
-        const pos = [];
-        const tOrder = [];
-        const tChaos = [];
-        const colCurrent = [];
-        const colPeace = []; 
-        const colAnger = [];
-
-        const cPlanetP = new THREE.Color(CONFIG.planetColorPeace);
-        const cRingP = new THREE.Color(CONFIG.ringColorPeace);
-        const cPlanetA = new THREE.Color(CONFIG.planetColorAnger);
-        const cRingA = new THREE.Color(CONFIG.ringColorAnger);
-
-        for(let i=0; i<count; i++){
-            // Order State
-            let ox, oy, oz;
-            let pR, pG, pB; 
-            let aR, aG, aB; 
-
-            if(i < count * 0.65) {
-                // Planet
-                const theta = Math.random() * Math.PI * 2;
-                const phi = Math.acos((Math.random() * 2) - 1);
-                const r = CONFIG.planetRadius + (Math.random()-0.5)*2;
-                ox = r * Math.sin(phi) * Math.cos(theta);
-                oy = r * Math.sin(phi) * Math.sin(theta);
-                oz = r * Math.cos(phi);
-                
-                if(Math.random()>0.6) {
-                    pR=1; pG=1; pB=1; aR=1; aG=1; aB=0.5;
-                } else {
-                    pR=cPlanetP.r; pG=cPlanetP.g; pB=cPlanetP.b;
-                    aR=cPlanetA.r; aG=cPlanetA.g; aB=cPlanetA.b;
-                }
-            } else {
-                // Ring
-                const ang = Math.random() * Math.PI * 2;
-                const r = CONFIG.ringInner + Math.random()*(CONFIG.ringOuter-CONFIG.ringInner);
-                ox = Math.cos(ang)*r;
-                oy = (Math.random()-0.5)*1.5;
-                oz = Math.sin(ang)*r;
-
-                if(Math.random()>0.5) {
-                    pR=0.7; pG=0.8; pB=0.9; aR=1.0; aG=0.9; aB=0.2;
-                } else {
-                    pR=cRingP.r; pG=cRingP.g; pB=cRingP.b;
-                    aR=cRingA.r; aG=cRingA.g; aB=cRingA.b;
-                }
-            }
-            // Chaos State
-            const cx = (Math.random()-0.5)*600;
-            const cy = (Math.random()-0.5)*400;
-            const cz = (Math.random()-0.5)*400;
-
-            pos.push(ox, oy, oz);
-            tOrder.push(ox, oy, oz);
-            tChaos.push(cx, cy, cz);
-            colCurrent.push(pR, pG, pB);
-            colPeace.push(pR, pG, pB);
-            colAnger.push(aR, aG, aB);
-        }
-
-        geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-        geometry.setAttribute('color', new THREE.Float32BufferAttribute(colCurrent, 3));
-        
-        const material = new THREE.PointsMaterial({
-            size: CONFIG.particleSize, map: texSharp, vertexColors: true, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.9
-        });
-        const system = new THREE.Points(geometry, material);
-
-        // --- 5. BOKEH & STARS ---
-        // Stars
-        const geoBg = new THREE.BufferGeometry();
-        const posBg = [];
-        for(let i=0; i<3000; i++){
-            const x = (Math.random()-0.5)*1200;
-            const y = (Math.random()-0.5)*1200;
-            const z = (Math.random()-0.5)*1200;
-            if(Math.abs(x)<200) continue; 
-            posBg.push(x,y,z);
-        }
-        geoBg.setAttribute('position', new THREE.Float32BufferAttribute(posBg,3));
-        const stars = new THREE.Points(geoBg, new THREE.PointsMaterial({ size: 2, map: texSharp, transparent: true, opacity: CONFIG.starOpacity, blending: THREE.AdditiveBlending }));
-
-        // Bokeh
-        const geoFg = new THREE.BufferGeometry();
-        const posFg = [];
-        const tOrderFg = [];
-        const tChaosFg = [];
-        const colFg = [];
-        const colFgPeace = [];
-        const colFgAnger = [];
-
-        for(let i=0; i<200; i++){
-            const x = (Math.random()-0.5)*300;
-            const y = (Math.random()-0.5)*200;
-            const z = 100 + Math.random()*150;
-            posFg.push(x,y,z);
-            tOrderFg.push(x*1.5, y*1.5, z);
-            tChaosFg.push(x,y,z);
-            colFg.push(1, 1, 1); 
-            colFgPeace.push(1, 0.9, 0.8);
-            colFgAnger.push(1, 0.4, 0.1);
-        }
-        geoFg.setAttribute('position', new THREE.Float32BufferAttribute(posFg,3));
-        geoFg.setAttribute('color', new THREE.Float32BufferAttribute(colFg, 3));
-        const bokeh = new THREE.Points(geoFg, new THREE.PointsMaterial({ size: 8, map: texBlur, transparent: true, opacity: CONFIG.bokehOpacity, blending: THREE.AdditiveBlending, depthWrite:false, vertexColors: true }));
-
-        const universe = new THREE.Group();
-        universe.add(system);
-        universe.add(stars);
-        universe.add(bokeh);
-        universe.rotation.z = 0.2;
-        universe.rotation.x = 0.2;
-        scene.add(universe);
-
-        // --- 6. AI LOGIC (Position Based) ---
-        let targetEmotionState = 0.5; 
-        let targetHeadX = 0; 
-        let targetHeadY = 0;
-        let targetZoomZ = CONFIG.baseDistance; 
-
-        let currEmotionState = 0.5;
-        let currHeadX = 0;
-        let currHeadY = 0;
-        let currZoomZ = CONFIG.baseDistance;
-
-        const video = document.getElementById('videoInput');
-        const statusText = document.getElementById('status');
-        const loadingScreen = document.getElementById('loading');
-
-        async function startAI() {
-            const modelURL = 'https://justadudewhohacks.github.io/face-api.js/models';
-            try {
-                await faceapi.nets.tinyFaceDetector.loadFromUri(modelURL);
-                await faceapi.nets.faceExpressionNet.loadFromUri(modelURL);
-                const stream = await navigator.mediaDevices.getUserMedia({ video: {} });
-                video.srcObject = stream;
-                video.addEventListener('play', () => {
-                    loadingScreen.style.display = 'none';
-                    detectFace();
-                });
-            } catch (err) {
-                loadingScreen.innerHTML = "Error accessing webcam.";
-                console.error(err);
-            }
-        }
-
-        async function detectFace() {
-            if(video.paused || video.ended) return;
-
-            // Detect Face Bounding Box
-            const detection = await faceapi.detectSingleFace(video, new faceapi.TinyFaceDetectorOptions()).withFaceExpressions();
-
-            if (detection) {
-                // 1. EMOTION
-                const { happy, angry } = detection.expressions;
-                const newEmotion = 0.5 - (happy * 0.5) + (angry * 0.5);
-                if(Math.abs(newEmotion - targetEmotionState) > 0.05) targetEmotionState = newEmotion;
-                
-                // 2. POSITION TRACKING (Pure X/Y Coordinate)
-                const box = detection.detection.box;
-                const centerX = box.x + (box.width / 2);
-                const centerY = box.y + (box.height / 2);
-                
-                // Video is 320x240
-                // Calculate normalized coordinates (-1 to 1)
-                
-                // INVERT X: Moving head left (on screen) should look left
-                // Since camera usually mirrors, Face X increases as you move Right.
-                // We want (FaceRight) -> +1, (FaceLeft) -> -1
-                const normX = (centerX - 160) / 160; 
-                
-                // Y Axis: Face Down (Higher Y) -> +1, Face Up -> -1
-                const normY = (centerY - 120) / 120;
-
-                // Deadzone logic to prevent jitter when still
-                if(Math.abs(normX - targetHeadX) > 0.02) targetHeadX = normX;
-                if(Math.abs(normY - targetHeadY) > 0.02) targetHeadY = normY;
-
-                // 3. ZOOM
-                const faceWidth = box.width;
-                const zoomOffset = (faceWidth - 110) * 1.5; 
-                let rawZoomZ = CONFIG.baseDistance - zoomOffset;
-                if(rawZoomZ < 150) rawZoomZ = 150;
-                if(rawZoomZ > 500) rawZoomZ = 500;
-                targetZoomZ = rawZoomZ;
-
-                // UI
-                if(happy > 0.6) {
-                    statusText.innerText = "State: Harmonic";
-                    statusText.style.color = CONFIG.planetColorPeace;
-                } else if(angry > 0.6) {
-                    statusText.innerText = "State: Critical";
-                    statusText.style.color = CONFIG.planetColorAnger;
-                } else {
-                    statusText.innerText = "Tracking Pilot Coordinates";
-                    statusText.style.color = "#88ccff";
-                }
-            } else {
-                statusText.innerText = "Signal Weak - Holding Position";
-                statusText.style.color = "#555";
-            }
-            setTimeout(() => detectFace(), 80);
-        }
-        startAI();
-
-        // --- 7. ANIMATION ---
-        const clock = new THREE.Clock();
-
-        function animate() {
-            requestAnimationFrame(animate);
-            const time = clock.getElapsedTime();
-
-            // A. SMOOTHING
-            currEmotionState += (targetEmotionState - currEmotionState) * CONFIG.smoothEmotion;
-            currHeadX += (targetHeadX - currHeadX) * CONFIG.smoothPosition;
-            currHeadY += (targetHeadY - currHeadY) * CONFIG.smoothPosition;
-            currZoomZ += (targetZoomZ - currZoomZ) * CONFIG.smoothZoom;
-
-            // B. UPDATE CAMERA & ROTATION
-            camera.position.z = currZoomZ;
-
-            // Base Rotation
-            universe.rotation.y += CONFIG.rotationSpeed + (currEmotionState * 0.003); 
-            
-            // POSITIONAL TRACKING
-            // We rotate the entire universe group based on Face X/Y
-            // Multiplier 0.8 makes the movement significant
-            // -currHeadY makes looking up (Y is negative on screen top) result in tilting up
-            universe.rotation.x = 0.2 + (currHeadY * 0.6); 
-            
-            // +currHeadX makes moving right rotate the scene to show the right perspective
-            universe.rotation.z = 0.2 - (currHeadX * 0.6); 
-
-            // C. PARTICLES (Color + Morph)
-            const p = system.geometry.attributes.position.array;
-            const c = system.geometry.attributes.color.array;
-
-            for(let i=0; i<count; i++) {
-                const i3 = i*3;
-                // Color
-                c[i3]   = colPeace[i3]   * (1 - currEmotionState) + colAnger[i3]   * currEmotionState;
-                c[i3+1] = colPeace[i3+1] * (1 - currEmotionState) + colAnger[i3+1] * currEmotionState;
-                c[i3+2] = colPeace[i3+2] * (1 - currEmotionState) + colAnger[i3+2] * currEmotionState;
-
-                // Position
-                let ox = tOrder[i3]; let oy = tOrder[i3+1]; let oz = tOrder[i3+2];
-                if(currEmotionState < 0.5 && i < count*0.65){
-                    const pulse = 1 + Math.sin(time + ox*0.1) * 0.02;
-                    ox*=pulse; oy*=pulse; oz*=pulse;
-                }
-                let cx = tChaos[i3]; let cy = tChaos[i3+1]; let cz = tChaos[i3+2];
-                cy += Math.sin(time * 0.5 + cx * 0.05) * CONFIG.waveIntensity;
-
-                p[i3]   = ox*(1-currEmotionState) + cx*currEmotionState;
-                p[i3+1] = oy*(1-currEmotionState) + cy*currEmotionState;
-                p[i3+2] = oz*(1-currEmotionState) + cz*currEmotionState;
-            }
-            system.geometry.attributes.position.needsUpdate = true;
-            system.geometry.attributes.color.needsUpdate = true;
-
-            // D. BOKEH
-            const pB = bokeh.geometry.attributes.position.array;
-            const cB = bokeh.geometry.attributes.color.array;
-
-            for(let i=0; i<200; i++) {
-                const i3 = i*3;
-                cB[i3]   = colFgPeace[i3]   * (1 - currEmotionState) + colFgAnger[i3]   * currEmotionState;
-                cB[i3+1] = colFgPeace[i3+1] * (1 - currEmotionState) + colFgAnger[i3+1] * currEmotionState;
-                cB[i3+2] = colFgPeace[i3+2] * (1 - currEmotionState) + colFgAnger[i3+2] * currEmotionState;
-
-                const drift = Math.sin(time*0.2 + i)*10;
-                let ox = tOrderFg[i3]; let oy = tOrderFg[i3+1] + drift; let oz = tOrderFg[i3+2];
-                let cx = tChaosFg[i3]; let cy = tChaosFg[i3+1] + drift; let cz = tChaosFg[i3+2];
-                pB[i3] = ox*(1-currEmotionState) + cx*currEmotionState;
-                pB[i3+1] = oy*(1-currEmotionState) + cy*currEmotionState;
-                pB[i3+2] = oz*(1-currEmotionState) + cz*currEmotionState;
-            }
-            bokeh.geometry.attributes.position.needsUpdate = true;
-            bokeh.geometry.attributes.color.needsUpdate = true;
-
-            renderer.render(scene, camera);
-        }
-
-        window.addEventListener('resize', () => {
-            camera.aspect = window.innerWidth/window.innerHeight;
-            camera.updateProjectionMatrix();
-            renderer.setSize(window.innerWidth, window.innerHeight);
-        });
-
-        animate();
-
-    </script>
+    animate();
+</script>
 </body>
 </html>
